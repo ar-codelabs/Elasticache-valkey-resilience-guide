@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GamingHub Architecture Review — Follow-up Recommendations</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; line-height: 1.7; color: #1a1a1a; background: #f8f9fa; padding: 40px 20px; }
+        .container { max-width: 850px; margin: 0 auto; background: white; border-radius: 12px; padding: 40px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+        h1 { font-size: 1.5rem; color: #232f3e; border-bottom: 3px solid #ff9900; padding-bottom: 12px; }
+        h2 { font-size: 1.2rem; color: #232f3e; margin-top: 36px; padding: 8px 12px; background: #f0f4f8; border-radius: 6px; }
+        h3 { font-size: 1rem; color: #37475a; margin-top: 20px; }
+        .question { background: #f3e5f5; border-left: 4px solid #7b1fa2; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+        .question strong { color: #4a148c; }
+        .answer { background: #e8f5e9; border-left: 4px solid #2e7d32; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+        .warning { background: #fff3e0; border-left: 4px solid #e65100; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+        .highlight { background: #e3f2fd; border-left: 4px solid #1565c0; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+        table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 0.9rem; }
+        th { background: #37475a; color: white; padding: 10px 14px; text-align: left; }
+        td { padding: 10px 14px; border-bottom: 1px solid #e8ecf0; vertical-align: top; }
+        tr:nth-child(even) { background: #f9fafb; }
+        code { background: #eef2f7; padding: 2px 6px; border-radius: 4px; font-size: 0.85rem; }
+        pre { background: #1a1a2e; color: #e0e0e0; padding: 16px; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; }
+        ul { margin: 12px 0 12px 24px; }
+        li { margin-bottom: 8px; }
+        .footer { margin-top: 40px; padding-top: 20px; border-top: 1px solid #e0e0e0; color: #666; font-size: 0.85rem; }
+    </style>
+</head>
+<body>
+<div class="container">
+
+<h1>GamingHub Architecture Review — Follow-up Recommendations</h1>
+<p>This document responds to your follow-up questions.</p>
+
+<!-- ===== Q1 ===== -->
+<h2>1. Enabling Auto Failover + Multi-AZ</h2>
+
+<div class="question">
+<strong>Your question:</strong> Can we do it in-place, or should we do via blue-green deployment, creating a new cluster first to ensure 0 downtime?
+</div>
+
+<div class="answer">
+<strong>Answer:</strong>
+
+<p><strong>This can be done in-place.</strong></p>
+
+<ul>
+<li>Enabling auto failover with cluster mode disabled: <code>modify-replication-group --automatic-failover-enabled</code></li>
+<li>Enabling Multi-AZ: also available through the same in-place modify operation</li>
+<li><strong>Enabling auto failover</strong> is possible in-place on the existing replication group. Because it involves a replication group state change, we recommend performing it during a low-traffic window</li>
+<li><strong>When a failover actually occurs</strong> (node failure, scaling, and so on): the duration depends on replica state, client reconnection behavior, DNS caching, and workload. We recommend validating it first with a planned failover test in a non-production environment</li>
+</ul>
+
+<p><strong>Recommendations:</strong></p>
+<ul>
+<li>Execute during a low-traffic window</li>
+<li>Confirm beforehand that, in the current 1P + 2R configuration, the replicas are placed in Availability Zones different from the primary</li>
+<li>For future failover events, handle them with the server-side fallback logic described in Q3</li>
+<li>Blue-green keeps the existing environment intact and gives you validation, gradual cutover, and a rollback window, which lowers change risk. Whether it is truly zero-downtime still depends on client reconnection, DNS TTL, data synchronization, and cutover design, so it requires separate validation</li>
+</ul>
+</div>
+
+<div class="highlight">
+<strong>Note:</strong> With Multi-AZ and auto failover enabled, a primary failure or certain planned node replacements are handled by promoting a replica, which minimizes downtime. The actual client-visible interruption, and how much it improves on the July 1 incident, depends on replica state, connection re-establishment, DNS caching, and workload, so we recommend validating with a planned failover test.<br><br>
+<strong>Reference:</strong> <a href="https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html" target="_blank">Minimizing downtime in ElastiCache by using Multi-AZ (AWS documentation)</a>
+</div>
+
+<!-- ===== Q2 ===== -->
+<h2>2. Migrating to Cluster Mode Enabled — Reviewing the Constraints</h2>
+
+<div class="question">
+<strong>Your question:</strong> Migrating to cluster mode enabled requires significant code changes. There are three constraints:
+<ol>
+<li>Multiple Redis databases are in use (separated per microservice/batch, and used for blue-green deployments)</li>
+<li>CROSSSLOT errors (MGET is in use)</li>
+<li>Read/write separation (relatively straightforward)</li>
+</ol>
+</div>
+
+
+<h3>Constraint 1: Multiple Redis Databases (Logical DB Separation)</h3>
+
+<div class="answer">
+<p><strong>Valkey 9.0 (available on ElastiCache from May 2026) supports multiple databases in cluster mode.</strong></p>
+
+<p>From the Valkey 9.0 cluster specification:</p>
+<pre>
+"Starting with version 9.0, Valkey cluster supports multiple databases,
+similar to standalone mode but with some additional restrictions.
+You can enable multi-database support using the cluster-databases setting."
+</pre>
+
+<p><strong>In other words, if you are currently on 8.x only DB 0 is available, but upgrading to Valkey 9.0 makes multiple databases usable in cluster mode as well.</strong> That said, a PoC should confirm whether the number of databases you use fits within the SELECT 0–15 range, and whether the setting can be applied through the ElastiCache parameter group.</p>
+
+<p><strong>Options:</strong></p>
+<ul>
+<li><strong>Option A (recommended): upgrade to Valkey 9.0, then migrate to cluster mode enabled</strong> — the multiple-database constraint is removed, which significantly narrows the scope of code changes. The <code>cluster-databases</code> setting lets you keep your existing database separation pattern</li>
+<li><strong>Option B: migrate on the current version (8.x)</strong> — separate namespaces using key prefixes (<code>svc1:key</code>, <code>batch:key</code>), or split the clusters themselves per service</li>
+</ul>
+
+<p><strong>Assessment:</strong> If the upgrade to Valkey 9.0 is feasible, the largest constraint is resolved and the migration becomes considerably more practical. We recommend confirming the upgrade path and compatibility.</p>
+</div>
+
+<h3>Constraint 2: CROSSSLOT Errors (MGET)</h3>
+
+<div class="answer">
+<p><strong>The CROSSSLOT constraint remains the same in Valkey 9.0/9.1.</strong> Multi-key commands are only valid within a single slot.</p>
+
+<p><strong>Alternatives:</strong></p>
+<ul>
+<li><strong>Use hash tags:</strong> including <code>{hashtag}</code> in the key maps the keys to the same slot
+<pre>
+// Before
+MGET user:123:profile user:123:settings user:123:prefs
+
+// After (hash tag applied)
+MGET {user123}:profile {user123}:settings {user123}:prefs
+→ all keys land in the same slot, so MGET works
+</pre>
+</li>
+<li><strong>Individual GETs with pipelining:</strong> split MGET into separate GETs but send them in a pipeline to reduce network round trips. Actual performance depends on shard distribution, response size, and client implementation, so it should be confirmed with a benchmark
+<pre>
+// Individual GETs in a pipeline
+pipe = redis.pipeline()
+pipe.get("key1")
+pipe.get("key2")
+pipe.get("key3")
+results = pipe.execute()  // fewer round trips than separate GETs
+                          // (the actual count depends on shard distribution)
+</pre>
+</li>
+</ul>
+
+<p><strong>Assessment:</strong> Hash tags require changes to the key structure, while splitting into a pipeline requires comparatively fewer code changes. The better fit depends on how frequently MGET is used and on your key structure.</p>
+</div>
+
+<h3>Constraint 3: Read/Write Separation</h3>
+
+<div class="answer">
+<p><strong>This is achievable with cluster mode enabled, but it requires a cluster-aware client and validation of replica read consistency.</strong></p>
+
+<ul>
+<li>In cluster mode, replica nodes can serve reads through the <code>READONLY</code> command</li>
+<li>Most client libraries provide an option to set the read preference to replicas</li>
+<li>This aligns with your own assessment that it is relatively straightforward</li>
+<li><strong>Note:</strong> when reading from replicas, replication lag means the latest data may not be immediately visible. For requests that require freshness right after a manifest switch, confirm separately whether a primary read is needed</li>
+</ul>
+</div>
+
+<h3>Cluster Mode Migration Summary</h3>
+
+<table>
+<tr><th>Constraint</th><th>Resolved on current 8.x?</th><th>Alternative</th><th>Code change scope</th></tr>
+<tr><td>Multiple Redis databases</td><td>No — DB 0 only</td><td>Key prefix separation or separate clusters</td><td>Large (key structure changes)</td></tr>
+<tr><td>CROSSSLOT (MGET)</td><td>No — same slot only</td><td>Hash tags or splitting into pipelined GETs</td><td>Medium (update MGET call sites)</td></tr>
+<tr><td>Read/write separation</td><td>Yes</td><td>Client read preference setting</td><td>Small (configuration change)</td></tr>
+</table>
+
+<div class="highlight">
+<strong>Conclusion:</strong> The benefit of cluster mode enabled (online resharding, which minimizes the impact of scaling) is clear. <strong>Upgrading to Valkey 9.0 resolves the largest constraint (multiple databases)</strong>, which makes the migration considerably more worth evaluating.<br><br>
+<strong>Recommended path:</strong><br>
+Step 1 (immediate): enable auto failover and Multi-AZ on the current Valkey 8.x, cluster mode disabled setup<br>
+Step 2 (evaluate): confirm whether the Valkey 9.0 upgrade is feasible (compatibility, testing)<br>
+Step 3 (migrate): evaluate the move to cluster mode enabled after the Valkey 9.0 upgrade. Multiple databases can be retained, but beyond the CROSSSLOT work, a compatibility assessment and PoC should come first, covering the cluster-aware client, Lua scripts, and backup/restore patterns
+</div>
+
+<!-- ===== Q3 ===== -->
+<h2>3. TV Clients Cannot Be Modified (10-second timeout + retry)</h2>
+
+<div class="question">
+<strong>Your situation:</strong> We are adding exponential backoff retries in API code which connects to Redis, but unfortunately the end TV clients cannot be modified immediately. The TV client has a timeout of 10 seconds &amp; retries when they do not get response within 10 seconds.
+</div>
+
+<div class="answer">
+<strong>Answer:</strong>
+
+<p><strong>The key is to build a server-side structure that returns either a valid response or a predefined degraded response within 10 seconds, without modifying the TV client.</strong></p>
+
+<p>Given a 10-second timeout with retries on the TV client, the server should be designed to return, within 10 seconds, either a response that satisfies the client contract and your freshness policy, or a predefined degraded response. We recommend the following server-side measures:</p>
+
+<p><strong>1. Reduce the Aurora DB connection acquire timeout in the Data API</strong></p>
+<ul>
+<li>The current 55-second setting means threads wait for up to 55 seconds during a storm and accumulate</li>
+<li>Determine the target value through staged experiments, based on your current P99 acquisition and query latency, in line with a fast-fail strategy</li>
+<li>Reducing the timeout should be designed together with bounded retries, circuit breaking, and per-country/per-key concurrency limits to prevent a retry surge</li>
+</ul>
+
+<p><strong>2. Fallback response logic (when Redis is unavailable)</strong></p>
+<ul>
+<li>Database fallback on Redis failure should be performed <strong>only within the database's safe capacity and under per-key/per-country concurrency limits</strong>. Sending every request to the database without limits reproduces the same overload as the cache storm</li>
+<li>Beyond the database protection threshold, apply previously cached stale responses, a degraded response, or a controlled failure policy</li>
+<li>→ Securing database safe capacity (see the first guide) is a prerequisite for the fallback strategy to be effective</li>
+</ul>
+
+<p><strong>3. Circuit breaker (optional)</strong></p>
+<ul>
+<li>Once Redis failures exceed a threshold, block Redis requests for a period and perform only limited fallback within the database's safe capacity and per-key/per-country concurrency limits</li>
+<li>Beyond the threshold, apply stale/degraded responses or a controlled failure policy to prevent database overload</li>
+</ul>
+
+<p><strong>4. Exponential backoff (in progress)</strong></p>
+<ul>
+<li>What you are adding now is the right direction</li>
+<li>Configure exponential backoff with jitter, a maximum retry count, and an overall timeout budget so that retries complete within 10 seconds without causing a surge of simultaneous retries</li>
+</ul>
+</div>
+
+<div class="highlight">
+<strong>Prerequisite:</strong> For the fallback above to work, the <strong>database must be sized to withstand the storm</strong> (see the first guide). If the database is overloaded as well, the fallback path also fails to respond within 10 seconds. Database sizing must come first for the server-side fallback strategy to be meaningful.
+</div>
+
+<div class="answer">
+<strong>Summary:</strong> In the short term you can respond without changing the TV client, by shortening server-side timeouts, adding fallback logic, and securing database safe capacity. We do recommend confirming the actual retry count and how the client handles a degraded response before finalizing the server-side timeout budget.
+</div>
+
+
+<!-- ===== Q4 ===== -->
+<h2>4. ALB Ingress — Migrating from Instance Mode to IP Mode Without Downtime</h2>
+
+<div class="question">
+<strong>Your situation:</strong>
+<ul>
+<li>Changing the IngressClass from instance to IP mode does not automatically switch the target group</li>
+<li>Changing NodePort to ClusterIP can cause a few seconds of service interruption</li>
+<li>Creating a new ALB and switching via Route 53 means reconfiguring dashboards and alarms, and losing history</li>
+<li>Attempting an Ingress group caused the existing ALB to be deleted, resulting in an outage (dev environment)</li>
+</ul>
+<strong>Question:</strong> What is the suggested method for this migration from instance mode to IP mode without any downtime?
+</div>
+
+<div class="answer">
+<strong>Recommended approach: create a new ALB and shift traffic gradually with Route 53 weighted routing</strong>
+
+<p>The second approach you considered, a new ALB with a Route 53 switch, is the safest. Step by step:</p>
+
+<ol>
+<li><strong>Preflight checks</strong> — confirm that your current AWS Load Balancer Controller and EKS versions are supported, and validate in staging that applying <code>alb.ingress.kubernetes.io/target-type: ip</code> to the new Ingress registers pod IPs in the target group as expected</li>
+<li><strong>Create the new Ingress (IP mode)</strong> — provision the new ALB through a separate Ingress resource, leaving the existing ALB untouched</li>
+<li><strong>Route 53 weighted routing</strong> — start with the existing ALB at weight 100 and the new ALB at weight 0</li>
+<li><strong>Gradual shift</strong> — move the weight progressively (0 → 10 → 50 → 100), validating canary criteria at each step (4xx/5xx, P95/P99 latency, unhealthy hosts, pod restarts)</li>
+<li><strong>Observation period</strong> — after the full shift, keep a sufficient observation period as a rollback window</li>
+<li><strong>Delete the old ALB</strong> — remove it once the observation period ends without issues</li>
+</ol>
+
+<p><strong>Items to confirm on the new ALB:</strong></p>
+<ul>
+<li>Whether the TLS certificate, WAF, auth, security groups, listener rules, access logs, tracing, alarms, and health endpoint are configured equivalently to the existing ALB</li>
+<li>DNS TTL and the expected convergence time before and after each weight change</li>
+<li>Route 53 weights determine the ratio of DNS responses and do not guarantee an exact request ratio. Set the observation time for each step with resolver/client DNS caching and existing keep-alive connections in mind</li>
+</ul>
+
+<p><strong>Regarding your concerns:</strong></p>
+<table>
+<tr><th>Concern</th><th>Response</th></tr>
+<tr><td>Reconfiguring Grafana dashboards and alarms</td><td>Build dashboards for the new target group and ALB before the switch. Monitor both in parallel, then remove the old ones after the cutover completes. Although CloudWatch metrics are retained, the dashboards and alarms for the new ALB still need to be prepared separately</td></tr>
+<tr><td>Losing ALB history</td><td>CloudWatch metrics are retained for 15 months even after the ALB is deleted</td></tr>
+<tr><td>The existing ALB was deleted when trying an Ingress group</td><td>The Ingress group must be created with a new group name. Placing the new Ingress in the same group as the existing one triggers a merge that attempts to recreate the existing ALB, so always use a separate group</td></tr>
+</table>
+</div>
+
+<div class="warning">
+<strong>Caution:</strong> Changing NodePort to ClusterIP in place can cause a few seconds of interruption and is not recommended in production. Route 53 weighted routing is the safest approach. When rolling back, account for DNS TTL convergence time and existing keep-alive connections.
+</div>
+
+<div class="highlight">
+<strong>Recommended sequence:</strong><br>
+Step 1: migrate the ALB from instance mode to IP mode (using the approach above)<br>
+Step 2: once the migration is stable, evaluate the Route 53 routing policy change (geolocation + health checks)<br><br>
+Running both at once introduces too many simultaneous change points, so we recommend proceeding sequentially.
+</div>
+
+<div class="footer">
+<p><strong>Disclaimer:</strong> This document contains general recommendations. Thorough testing and validation are required before applying them to your environment. We recommend validating in a staging environment first.</p>
+<br>
+<p>Thank you. Please feel free to reach out with any questions.</p>
+</div>
+
+</div>
+</body>
+</html>
