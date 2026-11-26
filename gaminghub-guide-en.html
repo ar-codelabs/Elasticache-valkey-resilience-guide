@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GamingHub Architecture Review — Recommendations</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; line-height: 1.7; color: #1a1a1a; background: #f8f9fa; padding: 40px 20px; }
+        .container { max-width: 800px; margin: 0 auto; background: white; border-radius: 12px; padding: 40px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+        h1 { font-size: 1.5rem; color: #232f3e; border-bottom: 3px solid #ff9900; padding-bottom: 12px; }
+        h2 { font-size: 1.2rem; color: #232f3e; margin-top: 32px; padding: 8px 12px; background: #f0f4f8; border-radius: 6px; }
+        h3 { font-size: 1rem; color: #37475a; margin-top: 20px; }
+        .section { margin-bottom: 32px; }
+        .highlight { background: #fff8e1; border-left: 4px solid #ff9900; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+        .recommendation { background: #e8f5e9; border-left: 4px solid #2e7d32; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+        .warning { background: #fce4ec; border-left: 4px solid #c62828; padding: 16px; border-radius: 0 8px 8px 0; margin: 16px 0; }
+        table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 0.9rem; }
+        th { background: #37475a; color: white; padding: 10px 14px; text-align: left; }
+        td { padding: 10px 14px; border-bottom: 1px solid #e8ecf0; }
+        tr:nth-child(even) { background: #f9fafb; }
+        code { background: #eef2f7; padding: 2px 6px; border-radius: 4px; font-size: 0.85rem; }
+        pre { background: #1a1a2e; color: #e0e0e0; padding: 16px; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; }
+        .footer { margin-top: 40px; padding-top: 20px; border-top: 1px solid #e0e0e0; color: #666; font-size: 0.85rem; }
+    </style>
+</head>
+<body>
+<div class="container">
+
+<h1>GamingHub Architecture Review — Recommendations</h1>
+
+<p>Hello. Based on our previous meeting and your answers to our questionnaire, we have summarized our recommendations across the three areas below.</p>
+
+<div class="highlight">
+<strong>Contents:</strong><br>
+1. Protecting the database during a cache invalidation storm (Aurora sizing + back-pressure management)<br>
+2. Route 53 routing improvements — Geolocation + Health Check based DR design<br>
+3. Application-level patterns for consideration (reference)
+</div>
+
+<!-- ===== 1. DB Sizing ===== -->
+<h2>1. Protecting the Database During a Cache Invalidation Storm</h2>
+
+<h3>Current State Analysis</h3>
+
+<p>Summarizing the information you provided:</p>
+
+<table>
+<tr><th>Item</th><th>Current state</th><th>Impact during a storm</th></tr>
+<tr><td>Batch frequency</td><td>Once every 24 hours (+ manual, once every 1–2 weeks)</td><td>Manifest key changes → requests fall through to the Data API</td></tr>
+<tr><td>Batch duration</td><td>30 seconds – 1 minute (per country)</td><td>The spike occurs during this window</td></tr>
+<tr><td>Scale of impact</td><td>1,000–10,000 records per country × 15–20 tables</td><td>Max ~200K RPM (3–4K RPS)</td></tr>
+<tr><td>Concurrent request control</td><td>None (no locking)</td><td>All requests for the same key reach the database</td></tr>
+<tr><td>DB connection pool</td><td>1–5 per pod</td><td>Connection acquisition waits and timeout accumulation are possible</td></tr>
+</table>
+
+<div class="warning">
+<strong>Core issue:</strong> In the current design, when the cache collapses the database collapses with it. The system should be designed so that the database stays healthy even when the cache does not.
+</div>
+
+<h3>Recommendation 1-A: Database Sizing — Capacity to Absorb a Storm</h3>
+
+<div class="recommendation">
+<strong>Principle:</strong> The Aurora reader should be sized to absorb the load even if all cache misses flow through to the database.
+</div>
+
+<p><strong>Basis for sizing:</strong></p>
+<ul>
+<li><strong>Upper-bound scenario:</strong> Roughly 3,000–4,000 RPS reaches the Data API during the storm window. The actual Aurora load depends on the L3 cache hit ratio, the number of queries per request, and the concurrency on individual keys, so sizing should be based on the observed Aurora QPS and query latency during that window</li>
+<li>Current connection pool: 1–5 per pod → the configured maximum is (number of pods × 5). Actual concurrent usage and acquire wait time should be confirmed through load testing and operational metrics</li>
+<li>The Aurora reader instance type must be able to sustain the resulting connection count and query load</li>
+</ul>
+
+<p><strong>Items to confirm:</strong></p>
+<ul>
+<li>The current Aurora reader instance type and its <code>max_connections</code> value</li>
+<li>CPUUtilization, DatabaseConnections, ReadLatency and DBLoad during the storm, plus query throughput and P95/P99 query latency from Performance Insights</li>
+<li>Data API L3 cache hit ratio, queries per request, and connection acquire wait time</li>
+<li>The relationship between (number of pods × pool size) and the reader's <code>max_connections</code>, along with actual concurrent connection usage</li>
+</ul>
+
+<p><strong>Recommended direction:</strong></p>
+<ul>
+<li>Estimate the peak connection count during a storm and confirm that the Aurora reader's <code>max_connections</code> can accommodate it</li>
+<li>If it cannot, scale up the reader instance type or add read replicas</li>
+<li>Review the pool size as well (currently 1–5). Note that raising it too high can overload the database, so an appropriate value should be derived from measurements</li>
+</ul>
+
+<h3>Recommendation 1-B: Back-pressure Management</h3>
+
+<div class="recommendation">
+<strong>Principle:</strong> When writing large volumes, widen the window so the load does not concentrate at a single point in time.
+</div>
+
+<p><strong>Today:</strong> Batch completes → manifest key changes immediately → all requests hit the database at once</p>
+
+<p><strong>Improvement options:</strong></p>
+<ul>
+<li><strong>Segment by country and table:</strong> You mentioned that countries are already staggered. Updating tables sequentially within the same country, and changing the manifest per table, spreads the spike further</li>
+<li><strong>Use an acceptable staleness window:</strong> If the business can tolerate a stale window (for example, a few minutes), updating tables sequentially inside that window lowers the peak. The acceptable staleness period should be confirmed per country and content type</li>
+<li><strong>Micro-batch or queue:</strong> Instead of changing the manifest key in one step, changing it per data group distributes the database load over time</li>
+</ul>
+
+<h3>Follow-up Discussion</h3>
+
+<div class="highlight">
+<strong>Question:</strong> Are there approaches you are already considering at the application level to handle the spike caused by the batch?<br><br>
+In the current architecture, we see the most effective improvement as a combination of database sizing and building back-pressure into the invalidation logic.
+</div>
+
+<!-- ===== 2. Route 53 ===== -->
+<h2>2. Route 53 Routing Improvements — Geolocation + Health Check Based DR</h2>
+
+<h3>Current Problem</h3>
+
+<table>
+<tr><th>Current setting</th><th>Issue</th></tr>
+<tr><td>Route 53 latency-based routing</td><td>It needs to be confirmed whether the observed regional shift came from the Route 53 latency policy, OSB routing, or DNS TTL</td></tr>
+<tr><td>Example: latency rises during a cache storm</td><td>Unintended regional shifts were observed, with users being routed to a different region</td></tr>
+</table>
+
+<div class="warning">
+<strong>Root cause analysis:</strong> Latency-based routing selects the DNS response based on network latency to each Region from the AWS network perspective. Whether this particular shift originated from the Route 53 latency policy, OSB routing, DNS TTL, or another factor should be confirmed by reviewing Route 53 public DNS query logging (if enabled), OSB request logs, DNS TTL settings, and ALB access logs and CloudWatch metrics together. Moving to geolocation removes latency from the Region selection criteria. Note that the mapping is evaluated using the DNS resolver location, so the DNS query path for each OSB should be validated beforehand.
+</div>
+
+<div class="warning">
+<strong>Note — Per-target-group routing constraint:</strong> Route 53 routes at the level of DNS endpoints and records. It cannot shift traffic to another Region based on the state of one specific target group behind a shared ALB. If failure isolation at the target group level is required, consider separating that workload onto its own ALB and hostname, or implementing target-health based load shedding at the ingress or application layer.
+</div>
+
+<h3>Recommendation: Layering Geolocation Routing with Failover Health Checks</h3>
+
+<div class="recommendation">
+<strong>Core principle:</strong><br>
+• <strong>Geolocation</strong> decides where a request should go<br>
+• <strong>Health checks</strong> decide whether that Region is available<br>
+→ Latency is removed from the Route 53 routing decision so that increased latency alone does not change the Region. The path selection logic in the OSB/CDN layer should be reviewed separately.
+</div>
+
+<h3>Design Structure</h3>
+
+<pre>
+User DNS query (api.example.com)
+        │
+        ▼
+┌──────────────────────────────────────────────────┐
+│  [Stage 1] Geolocation routing                    │
+│  DNS resolver location → predefined region group  │
+└──────────────────────────────────────────────────┘
+   │ Americas/Default       │ Europe
+   ▼                        ▼
+┌──────────────────────────────────────────────────┐
+│  [Stage 2] Failover routing + health check        │
+│  Determine whether the Region is available        │
+└──────────────────────────────────────────────────┘
+
+ Americas/Default:
+   PRIMARY:   us-east-1 (Virginia) [Health Check]
+   SECONDARY: eu-west-1 (Ireland)  [DR]
+
+ Europe:
+   PRIMARY:   eu-west-1 (Ireland)  [Health Check]
+   SECONDARY: us-east-1 (Virginia) [DR]
+</pre>
+
+<p style="font-size:0.85rem; color:#666;">Note: the diagram above represents the conceptual goal. Route 53 geolocation routing evaluates the location of the recursive resolver that forwarded the query, not the physical location of the end TV. If the OSB/CDN performs the DNS lookup, the OSB/CDN resolver location may be the deciding factor, so the actual DNS query path should be validated. Implementation requires a nested DNS design: build a separate failover hostname per region group, then have the upper-level geolocation record point to it as an alias. See the attached guide, "Route 53 Geolocation Routing with DR Configuration," for details.</p>
+
+<h3>Behavior Scenarios</h3>
+
+<table>
+<tr><th>Situation</th><th>Result</th></tr>
+<tr><td>Normal operation</td><td>Traffic is routed to the designated Region according to the predefined geolocation mapping. While health checks pass, increased latency alone does not trigger a shift</td></tr>
+<tr><td><strong>Latency increases only</strong> (health check still healthy)</td><td><strong>Region is retained</strong> — prevents the unintended latency-driven regional shift</td></tr>
+<tr><td>Actual outage (health check fails)</td><td>Failover to the DR Region</td></tr>
+</table>
+
+<h3>Health Check Design Considerations</h3>
+
+<div class="highlight">
+<strong>Key point:</strong> The core of health check design is distinguishing increased latency from an actual outage.<br><br>
+• Base the design on <strong>error count (5xx) or availability</strong> rather than response time alone<br>
+• Route 53 health checks support CloudWatch alarms based on a single metric only (metric math alarms are not supported). You can use a threshold alarm on a single metric such as <code>HTTPCode_ELB_5XX_Count</code>, but the threshold and evaluation period should account for normal traffic volume so that a small number of 5xx responses during low-traffic hours does not trigger failover. If a ratio-based condition is required, publish a custom metric from the application and alarm on it, or combine the design with Route 53 endpoint/canary health checks<br>
+• → During a cache storm where only latency rises, the endpoint stays healthy and the Region does not change<br>
+• → Only a genuine outage (a surge in 5xx responses) marks the endpoint unhealthy and triggers DR failover
+</div>
+
+<h3>Detailed Configuration Guide</h3>
+
+<p>We are also sharing the attached document, <strong>"Route 53 Geolocation Routing with DR Configuration,"</strong> which includes CLI examples, record configuration examples, and caveats.</p>
+
+<p>Key contents:</p>
+<ul>
+<li>How to layer geolocation and failover routing (nested routing)</li>
+<li>Creating and configuring health checks (with AWS CLI examples)</li>
+<li>The required default record (handling unmapped locations)</li>
+<li>EvaluateTargetHealth configuration</li>
+<li>Validation for each behavior scenario</li>
+</ul>
+
+<!-- ===== 3. Application-level patterns ===== -->
+<h2>3. Application-Level Patterns for Consideration (Reference)</h2>
+
+<p>The patterns below can be considered at the application level to handle the batch-driven spike.</p>
+
+<table>
+<tr><th>Pattern</th><th>Description</th><th>Expected effect</th></tr>
+<tr>
+<td><strong>Single-flight / lock</strong></td>
+<td>On a cache miss, allow only one request per key to reach the database while the others wait and then read from the cache (for example, using SETNX)</td>
+<td>Substantially reduces concurrent database requests for the same key (the effect varies with the concurrency distribution across keys)</td>
+</tr>
+<tr>
+<td><strong>Manifest separation by country and table</strong></td>
+<td>Country-level manifest separation is already in place, so consider adding versioned manifest separation per data domain or table group to reduce the blast radius within a single country</td>
+<td>Distributes the spike peak</td>
+</tr>
+<tr>
+<td><strong>Cache pre-warming</strong></td>
+<td>After the batch completes, populate the cache starting with the highest-priority keys under a rate limit, then switch the versioned manifest atomically once the required data is in place. At roughly 500K keys, pre-warming itself can create load, so it should be performed in stages</td>
+<td>Minimizes the volume of misses</td>
+</tr>
+</table>
+
+<div class="highlight">
+<strong>Note:</strong> These patterns require application code changes. We recommend validating them in a staging environment first.<br><br>
+<strong>On KEDA/HPA:</strong> Scaling out pods during a cache storm can amplify request fan-out to the database, so we recommend designing the scaling strategy after the patterns above (single-flight, concurrency limits, back-pressure) are in place.
+</div>
+
+
+<div class="footer">
+<p><strong>Disclaimer:</strong> This document contains general recommendations based on our previous meeting and your questionnaire responses. Thorough testing and validation are required before applying them to your environment. The effect of each recommendation depends on actual traffic patterns, infrastructure configuration, and application logic, so we recommend validating in a staging environment first.</p>
+<br>
+Thank you. Please feel free to reach out with any questions.
+</div>
+
+</div>
+</body>
+</html>
